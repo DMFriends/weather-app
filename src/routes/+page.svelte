@@ -815,7 +815,6 @@
       <button
         type="button"
         class="icon-button card-refresh"
-        class:spinning={loadStatus !== "idle"}
         aria-label="Refresh {data.location.name} forecast"
         disabled={loadStatus !== "idle"}
         onclick={refreshShownLocation}
@@ -950,10 +949,6 @@
     cursor: default;
   }
 
-  .card-refresh.spinning svg {
-    animation: location-spin 0.8s linear infinite;
-  }
-
   .actions {
     display: flex;
     gap: 0.5rem;
@@ -1060,10 +1055,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .card-refresh.spinning svg {
-      animation: none;
-    }
-
     .location-loading-spinner {
       animation: none;
       border-color: #888;
