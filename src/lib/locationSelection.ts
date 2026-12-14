@@ -22,10 +22,9 @@ export function isSameSelection(a: LocationSelection | null, b: LocationSelectio
 const SELECTION_STORAGE_KEY = "weatherApp.selection.v1";
 
 /**
- * Persisted next to the forecast cache, so that a fresh launch knows whether
- * the cached forecast is for the current location. A launch always shows the
- * current location, so a cached forecast for another place must not be shown
- * while the device is still being located.
+ * Persisted next to the forecast cache, so that a fresh launch knows which
+ * location the cached forecast is for. The favorite star and the refresh
+ * button act on that location while the device is still being located.
  */
 export function readPersistedSelection(): LocationSelection | null {
   if (typeof localStorage === "undefined") return null;
@@ -37,6 +36,16 @@ export function readPersistedSelection(): LocationSelection | null {
     /* corrupt value: treat as unknown */
   }
   return null;
+}
+
+/**
+ * For a cached forecast saved without a persisted selection. Current-location
+ * forecasts are fetched with a "lat,lon" query, and searches use place names.
+ */
+export function selectionFromCachedQuery(query: string): LocationSelection {
+  return /^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$/.test(query)
+    ? CURRENT_LOCATION
+    : { kind: "place", query };
 }
 
 export function persistSelection(sel: LocationSelection): void {

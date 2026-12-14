@@ -49,6 +49,7 @@
       isSessionForecastFresh,
       persistSelection,
       readPersistedSelection,
+      selectionFromCachedQuery,
       setSessionForecast,
       setSessionSelection,
       type LocationSelection,
@@ -81,7 +82,10 @@
     let hourly: HourlyForecast[] = $state([]);
     let daily: DailyForecast[] = $state([]);
     let currentPrecipChancePct: number | null = $state(null);
+    /** The location the user asked for. While it loads, the page can still show another one. */
     let selection: LocationSelection | null = $state(null);
+    /** The location that `data` is for. */
+    let shownSelection: LocationSelection | null = $state(null);
     /** "locating" waits for a GPS fix; "loading" waits for the forecast API. */
     let loadStatus: "idle" | "locating" | "loading" = $state("idle");
     let error = $state("");
@@ -111,13 +115,18 @@
     let searchOpen = $state(false);
 
     function isLatLonFavorite(lat: number, lon: number, query?: string): boolean {
-      return matchesFavoriteLocation(favorites, lat, lon, query);
+      return matchesFavoriteLocation(favorites, { lat, lon, query });
     }
 
     let isCurrentFavorite = $derived.by(() => {
       const d = data;
       if (!d) return false;
-      return isLatLonFavorite(d.location.lat, d.location.lon, currentQuery ?? undefined);
+      return matchesFavoriteLocation(favorites, {
+        lat: d.location.lat,
+        lon: d.location.lon,
+        query: currentQuery ?? undefined,
+        nearbyName: shownSelection?.kind === "current" ? d.location.name : undefined,
+      });
     });
 
     let locationWatchId: string | undefined;
@@ -490,6 +499,7 @@
 
     function clearForecast() {
       data = null;
+      shownSelection = null;
       currentQuery = null;
       notificationPayload = null;
       notificationSyncEnabled = false;
@@ -510,6 +520,7 @@
     ) {
       writeForecastCache(entry.query, entry.response, entry.savedAt);
       persistSelection(sel);
+      shownSelection = sel;
       applyForecastResponse(entry.response, entry.query, opts);
     }
 
@@ -548,11 +559,18 @@
      * for the new one, and then loads a fresh forecast if needed. The current
      * location is always located again, because the device may have moved.
      */
-    async function selectLocation(sel: LocationSelection, opts?: { forceRefresh?: boolean }) {
+    /**
+     * `keepShown` leaves the current forecast on screen until the new one loads,
+     * instead of an empty page. A launch uses it to show the last forecast while
+     * the device is located.
+     */
+    async function selectLocation(
+      sel: LocationSelection,
+      opts?: { forceRefresh?: boolean; keepShown?: boolean }
+    ) {
       activeLoad?.abort();
       const load = new AbortController();
       activeLoad = load;
-      const previous = selection;
       selection = sel;
       setSessionSelection(sel);
       error = "";
@@ -563,7 +581,7 @@
         opts?.forceRefresh || sel.kind === "current" || !known || !isSessionForecastFresh(known);
       if (known) {
         showForecast(sel, known, { notify: !needsFetch });
-      } else if (!isSameSelection(previous, sel)) {
+      } else if (!opts?.keepShown && !isSameSelection(shownSelection, sel)) {
         clearForecast();
       }
       if (!needsFetch) {
@@ -613,18 +631,16 @@
       void maybeOfferAndroidBackgroundLocation();
     }
 
-    /** Fresh launch: always show the current location, with its last cached forecast while locating. */
+    /** Fresh launch: show the last forecast, whatever location it was for, while locating the device. */
     function loadOnLaunch() {
       markBootstrapped();
       const cached = readForecastCache<WeatherApiResponse>();
-      const persisted = readPersistedSelection();
-      // With no persisted selection the cached location is unknown. Showing it
-      // is better than an empty page while the device is located.
-      if (cached && (persisted === null || persisted.kind === "current")) {
-        selection = CURRENT_LOCATION;
-        showForecast(CURRENT_LOCATION, cached, { notify: false });
+      if (cached) {
+        const cachedSel = readPersistedSelection() ?? selectionFromCachedQuery(cached.query);
+        selection = cachedSel;
+        showForecast(cachedSel, cached, { notify: false });
       }
-      void selectLocation(CURRENT_LOCATION);
+      void selectLocation(CURRENT_LOCATION, { keepShown: true });
     }
 
     /**
@@ -676,7 +692,9 @@
     function toggleFavoriteForCurrent() {
       if (!data) return;
       const query = currentQuery ?? `${data.location.lat},${data.location.lon}`;
-      toggleFavoriteLocation(favoriteFromWeatherLocation(data.location, query));
+      toggleFavoriteLocation(favoriteFromWeatherLocation(data.location, query), {
+        nearbyName: shownSelection?.kind === "current" ? data.location.name : undefined,
+      });
       refreshFavorites();
     }
 
@@ -696,7 +714,9 @@
     }
 
     function refreshShownLocation() {
-      void selectLocation(selection ?? CURRENT_LOCATION, { forceRefresh: true });
+      // The button is on the card, so it refreshes the card's location even
+      // when a launch is still locating the device for another one.
+      void selectLocation(shownSelection ?? selection ?? CURRENT_LOCATION, { forceRefresh: true });
     }
 </script>
 
@@ -712,9 +732,9 @@
       onclick={() => (searchOpen = !searchOpen)}
     >
       {#if searchOpen}
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4,19L5,17.6l5.6-5.6L5,6.4L6.4,5l5.6,5.6L17.6,5L19,6.4L13.4,12l5.6,5.6L17.6,19L12,13.4L6.4,19Z" /></svg>
       {:else}
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.6-3.6" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6,21l-6.3-6.3q-0.75,0.6-1.72,0.95T9.5,16q-2.72,0-4.61-1.89Q3,12.23 3,9.5Q3,6.77 4.89,4.89T9.5,3t4.61,1.89T16,9.5q0,1.1-0.35,2.07T14.7,13.3L21,19.6L19.6,21ZM9.5,14q1.88,0 3.19-1.31T14,9.5T12.69,6.31T9.5,5T6.31,6.31T5,9.5t1.31,3.19T9.5,14Z" /></svg>
       {/if}
     </button>
   </header>
@@ -800,7 +820,7 @@
         disabled={loadStatus !== "idle"}
         onclick={refreshShownLocation}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12,20q-3.35,0-5.68-2.32T4,12T6.33,6.32T12,4q1.73,0 3.3,0.71Q16.88,5.43 18,6.75V4h2v7H13V9h4.2q-0.8-1.4-2.19-2.2T12,6Q9.5,6 7.75,7.75T6,12t1.75,4.25T12,18q1.93,0 3.48-1.1T17.65,14h2.1q-0.7,2.65-2.85,4.32T12,20Z" /></svg>
       </button>
       <div class="card-header">
         <h2>{data.location.name}</h2>
@@ -897,7 +917,7 @@
     border: 0;
     border-radius: 50%;
     background: transparent;
-    color: #444;
+    color: #1f1f1f;
     cursor: pointer;
   }
 
@@ -906,13 +926,9 @@
   }
 
   .icon-button svg {
-    width: 1.35rem;
-    height: 1.35rem;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2.2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+    width: 24px;
+    height: 24px;
+    fill: currentColor;
   }
 
   .search-toggle {

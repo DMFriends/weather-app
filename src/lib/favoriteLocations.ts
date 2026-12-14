@@ -74,15 +74,33 @@ function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number)
  */
 const MATCH_RADIUS_M = 1_500;
 
+/**
+ * A current-location forecast is named after the nearest town, but the weather
+ * API returns the device's own coordinates, which change slightly with every
+ * GPS fix and can be several kilometres from where that town was saved as a
+ * favorite. A favorite with the same town name within this distance is
+ * treated as the same place. Neighbouring towns have different names, so the
+ * wider radius does not merge them.
+ */
+const SAME_NAME_RADIUS_M = 25_000;
+
 /** City portion of a query/label, e.g. "Salem, Massachusetts, US" -> "salem". */
 function cityName(value: string | undefined): string {
 	if (!value) return "";
 	return normalizeQuery(value.split(",")[0] ?? value);
 }
 
+export type FavoriteMatchOptions = {
+	lat: number;
+	lon: number;
+	query?: string;
+	/** Town name of a current-location forecast; enables the {@link SAME_NAME_RADIUS_M} match. */
+	nearbyName?: string;
+};
+
 export function findMatchingFavorite(
 	items: FavoriteLocation[],
-	opts: { lat: number; lon: number; query?: string }
+	opts: FavoriteMatchOptions
 ): FavoriteLocation | undefined {
 	const id = buildFavoriteId(opts.lat, opts.lon);
 	const byId = items.find((f) => f.id === id);
@@ -98,21 +116,33 @@ export function findMatchingFavorite(
 	// agrees, so distinct neighbouring towns are never conflated. Without a name
 	// to verify against, distance alone is not trusted.
 	const targetName = cityName(opts.query);
-	if (!targetName) return undefined;
+	if (targetName) {
+		const nearby = items.find(
+			(f) =>
+				haversineMeters(f.lat, f.lon, opts.lat, opts.lon) <= MATCH_RADIUS_M &&
+				hasCityName(f, targetName)
+		);
+		if (nearby) return nearby;
+	}
+
+	const nearbyName = cityName(opts.nearbyName);
+	if (!nearbyName) return undefined;
 	return items.find(
 		(f) =>
-			haversineMeters(f.lat, f.lon, opts.lat, opts.lon) <= MATCH_RADIUS_M &&
-			(cityName(f.query) === targetName || cityName(f.label) === targetName)
+			haversineMeters(f.lat, f.lon, opts.lat, opts.lon) <= SAME_NAME_RADIUS_M &&
+			hasCityName(f, nearbyName)
 	);
+}
+
+function hasCityName(f: FavoriteLocation, name: string): boolean {
+	return cityName(f.query) === name || cityName(f.label) === name;
 }
 
 export function matchesFavoriteLocation(
 	items: FavoriteLocation[],
-	lat: number,
-	lon: number,
-	query?: string
+	opts: FavoriteMatchOptions
 ): boolean {
-	return findMatchingFavorite(items, { lat, lon, query }) !== undefined;
+	return findMatchingFavorite(items, opts) !== undefined;
 }
 
 export function buildFavoriteId(lat: number, lon: number): string {
@@ -167,7 +197,7 @@ export function isFavoriteLocation(id: string): boolean {
 }
 
 export function isFavoriteLatLon(lat: number, lon: number, query?: string): boolean {
-	return matchesFavoriteLocation(readFavoriteLocations(), lat, lon, query);
+	return matchesFavoriteLocation(readFavoriteLocations(), { lat, lon, query });
 }
 
 /** Align stored favorite coordinates with the API location after a successful fetch. */
@@ -206,12 +236,20 @@ export function removeFavoriteLocation(id: string): FavoriteLocation[] {
 	return readFavoriteLocations();
 }
 
-export function toggleFavoriteLocation(loc: FavoriteLocation): {
+export function toggleFavoriteLocation(
+	loc: FavoriteLocation,
+	opts?: { nearbyName?: string }
+): {
 	items: FavoriteLocation[];
 	added: boolean;
 } {
 	const items = readFavoriteLocations();
-	const existing = findMatchingFavorite(items, { lat: loc.lat, lon: loc.lon, query: loc.query });
+	const existing = findMatchingFavorite(items, {
+		lat: loc.lat,
+		lon: loc.lon,
+		query: loc.query,
+		nearbyName: opts?.nearbyName,
+	});
 	if (existing) {
 		return { items: removeFavoriteLocation(existing.id), added: false };
 	}
