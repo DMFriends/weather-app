@@ -1,11 +1,8 @@
 <script lang="ts">
     import { Geolocation } from "@capacitor/geolocation";
+    import type { CitySearchSuggestion } from "$lib/citySearchSuggestions";
+    import LocationSearch from "$lib/components/LocationSearch.svelte";
     import {
-      fetchCitySearchSuggestions,
-      type CitySearchSuggestion,
-    } from "$lib/citySearchSuggestions";
-    import {
-      buildQueryFromSuggestion,
       favoriteFromSuggestion,
       favoriteFromWeatherLocation,
       matchesFavoriteLocation,
@@ -44,6 +41,18 @@
       registerHomeRefresh,
       unregisterHomeRefresh,
     } from "$lib/sessionState";
+    import {
+      CURRENT_LOCATION,
+      getSessionForecast,
+      getSessionSelection,
+      isSameSelection,
+      isSessionForecastFresh,
+      persistSelection,
+      readPersistedSelection,
+      setSessionForecast,
+      setSessionSelection,
+      type LocationSelection,
+    } from "$lib/locationSelection";
     import { onDestroy, onMount } from "svelte";
 
     function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number) {
@@ -57,8 +66,6 @@
       return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
     }
 
-    type WeatherApiCitySearchResult = CitySearchSuggestion;
-
     function buildHourlyAndDaily(resp: WeatherApiResponse) {
       hourly = buildHourly(resp);
       daily = buildDaily(resp);
@@ -68,12 +75,15 @@
       );
     }
 
-    let city = $state("");
     let data: WeatherApiResponse | null = $state(null);
+    /** The query that produced `data`. */
+    let currentQuery: string | null = $state(null);
     let hourly: HourlyForecast[] = $state([]);
     let daily: DailyForecast[] = $state([]);
     let currentPrecipChancePct: number | null = $state(null);
-    let loading = $state(false);
+    let selection: LocationSelection | null = $state(null);
+    /** "locating" waits for a GPS fix; "loading" waits for the forecast API. */
+    let loadStatus: "idle" | "locating" | "loading" = $state("idle");
     let error = $state("");
     let tempUnit: TempUnit = $state(loadInitialTempUnit());
     /** Last snapshot for the ongoing weather notification; posting is gated by {@link notificationSyncEnabled}. */
@@ -96,17 +106,9 @@
       if (!p || !notificationSyncEnabled) return;
       void syncWeatherNotification(p.weather, p.precipPct, u);
     });
-    let suggestions: WeatherApiCitySearchResult[] = $state([]);
-    let suggestionsOpen = $state(false);
-    let suggestionsLoading = $state(false);
-    let suggestionsError = $state("");
-    let highlightedSuggestionIdx: number = $state(-1);
-    let favorites: FavoriteLocation[] = $state(readFavoriteLocations());
-    let cityInputFocused = $state(false);
 
-    let favoritesOpen = $derived(
-      cityInputFocused && city.trim().length < 2 && favorites.length > 0 && !suggestionsOpen
-    );
+    let favorites: FavoriteLocation[] = $state(readFavoriteLocations());
+    let searchOpen = $state(false);
 
     function isLatLonFavorite(lat: number, lon: number, query?: string): boolean {
       return matchesFavoriteLocation(favorites, lat, lon, query);
@@ -115,29 +117,20 @@
     let isCurrentFavorite = $derived.by(() => {
       const d = data;
       if (!d) return false;
-      const cached = readForecastCache<WeatherApiResponse>();
-      return isLatLonFavorite(d.location.lat, d.location.lon, cached?.query);
+      return isLatLonFavorite(d.location.lat, d.location.lon, currentQuery ?? undefined);
     });
-
-    let suggestTimer: ReturnType<typeof setTimeout> | undefined;
-    let suggestAbort: AbortController | undefined;
-
-    let suppressSuggestOnce = false;
-
-    /** Window scroll Y captured on city input pointerdown; used to undo browser scroll-into-view / keyboard jumps. */
-    let scrollLockBeforeCityInput: number | null = null;
-    /** Snapshot before clearing on focus; restored on blur if the field is still empty. */
-    let cityRestoreSnapshot: string | null = null;
-    /** True after a successful forecast fetch triggered from the city field this focus session. */
-    let cityForecastCommittedThisFocus = false;
-    let cityBlurRestoreTimer: ReturnType<typeof setTimeout> | undefined;
 
     let locationWatchId: string | undefined;
     let lastWatchLat: number | null = null;
     let lastWatchLon: number | null = null;
     let lastWatchFetchAt = 0;
 
-    let locationPending = $state(false);
+    /**
+     * Owned by the current selection. Selecting another location or unmounting
+     * the page aborts it, and every async step checks it before it changes the
+     * page, so a slow load for an old selection can never replace a newer one.
+     */
+    let activeLoad: AbortController | undefined;
 
     let bgLocPromptOpen = $state(false);
     let bgPromptOfferedThisSession = $state(false);
@@ -281,6 +274,13 @@
                 }
               }
             );
+            // A fix can settle the promise before watchPosition returns its id,
+            // and cleanup() cannot clear a watch without an id.
+            if (settled && watchId) {
+              const id = watchId;
+              watchId = undefined;
+              Geolocation.clearWatch({ id }).catch(() => {});
+            }
           } catch {
             try {
               const pos = await Geolocation.getCurrentPosition({
@@ -331,21 +331,27 @@
       return await getInitialPositionWithStrategy(mode);
     }
 
-    async function stopGpsWatch() {
-      if (!locationWatchId) return;
-      const id = locationWatchId;
-      locationWatchId = undefined;
+    async function clearWatchQuietly(id: string) {
       try {
         await Geolocation.clearWatch({ id });
       } catch {
         /* clearWatch may be unavailable on web */
       }
+    }
+
+    async function stopGpsWatch() {
+      if (!locationWatchId) return;
+      const id = locationWatchId;
+      locationWatchId = undefined;
+      await clearWatchQuietly(id);
       lastWatchLat = null;
       lastWatchLon = null;
     }
 
-    async function startGpsWatch(initialLat: number, initialLon: number) {
+    /** Refreshes the current-location forecast when the device moves, until `load` is aborted. */
+    async function startGpsWatch(initialLat: number, initialLon: number, load: AbortController) {
       await stopGpsWatch();
+      if (load.signal.aborted) return;
       lastWatchLat = initialLat;
       lastWatchLon = initialLon;
       lastWatchFetchAt = Date.now();
@@ -354,7 +360,7 @@
       const s = strategyForPrecisionMode(mode);
 
       try {
-        locationWatchId = await Geolocation.watchPosition(
+        const watchId = await Geolocation.watchPosition(
           {
             enableHighAccuracy: s.enableHighAccuracy,
             timeout: mode === "precise" ? 40000 : 25000,
@@ -364,7 +370,7 @@
             enableLocationFallback: s.enableLocationFallback,
           },
           async (position, err) => {
-            if (err || !position) return;
+            if (err || !position || load.signal.aborted) return;
             // Reject fixes worse than our ceiling so one wildly uncertain reading
             // does not jump the forecast to the wrong area.
             const acc = position.coords.accuracy;
@@ -389,16 +395,21 @@
 
             try {
               const q = `${lat},${lon}`;
-              const resp = await fetchWeatherForecast(q);
-              writeForecastCache(q, resp);
-              suppressSuggestOnce = true;
-              city = resp.location.name;
-              applyForecastResponse(resp);
+              const resp = await fetchWeatherForecast(q, { signal: load.signal });
+              if (load.signal.aborted) return;
+              commitForecast(CURRENT_LOCATION, q, resp);
             } catch (e) {
-              console.error(e);
+              if (!load.signal.aborted) console.error(e);
             }
           }
         );
+        // Registration is async, so the selection can change before it finishes.
+        // stopGpsWatch cannot clear a watch that has no id yet, so clear it here.
+        if (load.signal.aborted) {
+          await clearWatchQuietly(watchId);
+          return;
+        }
+        locationWatchId = watchId;
       } catch (e) {
         console.error(e);
       }
@@ -461,8 +472,13 @@
       await closeBgPromptIfGranted();
     }
 
-    function applyForecastResponse(resp: WeatherApiResponse, opts?: { notify?: boolean }) {
+    function applyForecastResponse(
+      resp: WeatherApiResponse,
+      query: string,
+      opts?: { notify?: boolean }
+    ) {
       data = resp;
+      currentQuery = query;
       buildHourlyAndDaily(resp);
       notificationPayload = { weather: resp, precipPct: currentPrecipChancePct };
       const notify = opts?.notify ?? true;
@@ -470,6 +486,40 @@
         notificationSyncEnabled = true;
         void syncAlertNotifications(getRelevantAlerts(resp), resp.location);
       }
+    }
+
+    function clearForecast() {
+      data = null;
+      currentQuery = null;
+      notificationPayload = null;
+      notificationSyncEnabled = false;
+      hourly = [];
+      daily = [];
+      currentPrecipChancePct = null;
+    }
+
+    /**
+     * Shows a forecast for `sel` and saves it to the persisted cache, which the
+     * hourly, daily and alerts pages read. `entry.savedAt` is kept so that an
+     * older forecast does not look fresh to those pages.
+     */
+    function showForecast(
+      sel: LocationSelection,
+      entry: { query: string; response: WeatherApiResponse; savedAt: number },
+      opts?: { notify?: boolean }
+    ) {
+      writeForecastCache(entry.query, entry.response, entry.savedAt);
+      persistSelection(sel);
+      applyForecastResponse(entry.response, entry.query, opts);
+    }
+
+    function commitForecast(sel: LocationSelection, query: string, resp: WeatherApiResponse) {
+      setSessionForecast(sel, query, resp);
+      if (sel.kind === "place") {
+        syncFavoriteWithWeatherLocation(query, resp.location);
+        refreshFavorites();
+      }
+      showForecast(sel, { query, response: resp, savedAt: Date.now() });
     }
 
     async function ensureLocationPermission(): Promise<boolean> {
@@ -481,7 +531,6 @@
         try {
           const requested = await Geolocation.requestPermissions();
           if (requested.location !== "granted" && requested.coarseLocation !== "granted") {
-            error = "Location permission denied. Enter a city to get weather.";
             return false;
           }
         } catch {
@@ -493,442 +542,196 @@
       return true;
     }
 
-    /** Geolocate + forecast + optional notification sync (used after cache paint and for “My location”). */
-    async function fetchForecastFromCurrentPosition(notify: boolean): Promise<boolean> {
-      cancelCityBlurRevertTimer();
-      await stopGpsWatch();
-      if (!(await ensureLocationPermission())) return false;
-      const pos = await getAccurateInitialPosition();
-      const { latitude, longitude } = pos.coords;
-      const q = `${latitude},${longitude}`;
-      const resp = await fetchWeatherForecast(q);
-      writeForecastCache(q, resp);
-      suppressSuggestOnce = true;
-      city = resp.location.name;
-      applyForecastResponse(resp, { notify });
-      await startGpsWatch(latitude, longitude);
-      void maybeOfferAndroidBackgroundLocation();
-      return true;
-    }
-
-    /** Fresh launch: paint last cached forecast immediately, then refresh from current GPS in the background. */
-    async function loadWeatherOnOpenOrResume() {
+    /**
+     * The only way to change the location the home page shows. It aborts the
+     * load of the previous selection, shows a forecast this session already has
+     * for the new one, and then loads a fresh forecast if needed. The current
+     * location is always located again, because the device may have moved.
+     */
+    async function selectLocation(sel: LocationSelection, opts?: { forceRefresh?: boolean }) {
+      activeLoad?.abort();
+      const load = new AbortController();
+      activeLoad = load;
+      const previous = selection;
+      selection = sel;
+      setSessionSelection(sel);
       error = "";
-      // Mark before the network call so that a back-nav while we're fetching
-      // doesn't kick off a second concurrent refresh.
-      markBootstrapped();
-      const cached = readForecastCache<WeatherApiResponse>();
-      if (cached) {
-        suppressSuggestOnce = true;
-        city = cached.response.location.name;
-        applyForecastResponse(cached.response, { notify: false });
-        locationPending = false;
-        loading = false;
-        void startGpsWatch(cached.response.location.lat, cached.response.location.lon);
-        void (async () => {
-          loading = true;
-          locationPending = true;
-          try {
-            await fetchForecastFromCurrentPosition(true);
-          } catch (e) {
-            console.error(e);
-          } finally {
-            loading = false;
-            locationPending = false;
-          }
-        })();
+      void stopGpsWatch();
+
+      const known = getSessionForecast(sel);
+      const needsFetch =
+        opts?.forceRefresh || sel.kind === "current" || !known || !isSessionForecastFresh(known);
+      if (known) {
+        showForecast(sel, known, { notify: !needsFetch });
+      } else if (!isSameSelection(previous, sel)) {
+        clearForecast();
+      }
+      if (!needsFetch) {
+        loadStatus = "idle";
         return;
       }
 
-      loading = true;
-      locationPending = true;
-      data = null;
-      notificationPayload = null;
-      notificationSyncEnabled = false;
-      hourly = [];
-      daily = [];
-      currentPrecipChancePct = null;
+      loadStatus = sel.kind === "current" ? "locating" : "loading";
       try {
-        const ok = await fetchForecastFromCurrentPosition(true);
-        if (!ok) await stopGpsWatch();
+        if (sel.kind === "current") {
+          await loadCurrentLocation(load);
+        } else {
+          const resp = await fetchWeatherForecast(sel.query, { signal: load.signal });
+          if (load.signal.aborted) return;
+          commitForecast(sel, sel.query, resp);
+        }
       } catch (e: unknown) {
+        if (load.signal.aborted) return;
+        console.error(e);
         const msg = e instanceof Error ? e.message : String(e);
         error =
           msg ||
-          "Could not get your location. Enter a city and tap Get weather.";
-        console.error(e);
-        await stopGpsWatch();
+          (sel.kind === "current"
+            ? "Could not get your location. Search for a city instead."
+            : "Request failed");
       } finally {
-        locationPending = false;
-        loading = false;
+        if (activeLoad === load) loadStatus = "idle";
       }
     }
 
-    /** “My location” button: always bypass UI cache and fetch from current GPS + API. */
-    async function loadWeatherFromCurrentLocation() {
-      error = "";
-      loading = true;
-      locationPending = true;
-      try {
-        const ok = await fetchForecastFromCurrentPosition(true);
-        if (!ok) await stopGpsWatch();
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        error =
-          msg ||
-          "Could not get your location. Enter a city and tap Get weather.";
-        console.error(e);
-        await stopGpsWatch();
-      } finally {
-        locationPending = false;
-        loading = false;
+    async function loadCurrentLocation(load: AbortController) {
+      const permitted = await ensureLocationPermission();
+      if (load.signal.aborted) return;
+      if (!permitted) {
+        error = "Location permission denied. Search for a city instead.";
+        return;
+      }
+      const pos = await getAccurateInitialPosition();
+      if (load.signal.aborted) return;
+      loadStatus = "loading";
+      const { latitude, longitude } = pos.coords;
+      const q = `${latitude},${longitude}`;
+      const resp = await fetchWeatherForecast(q, { signal: load.signal });
+      if (load.signal.aborted) return;
+      commitForecast(CURRENT_LOCATION, q, resp);
+      void startGpsWatch(latitude, longitude, load);
+      void maybeOfferAndroidBackgroundLocation();
+    }
+
+    /** Fresh launch: always show the current location, with its last cached forecast while locating. */
+    function loadOnLaunch() {
+      markBootstrapped();
+      const cached = readForecastCache<WeatherApiResponse>();
+      const persisted = readPersistedSelection();
+      // With no persisted selection the cached location is unknown. Showing it
+      // is better than an empty page while the device is located.
+      if (cached && (persisted === null || persisted.kind === "current")) {
+        selection = CURRENT_LOCATION;
+        showForecast(CURRENT_LOCATION, cached, { notify: false });
+      }
+      void selectLocation(CURRENT_LOCATION);
+    }
+
+    /**
+     * Back-navigation remounts this page. Restore the session's selection
+     * without a new request when its forecast is still fresh.
+     */
+    function restoreOnRemount() {
+      const sel = getSessionSelection() ?? CURRENT_LOCATION;
+      const known = getSessionForecast(sel);
+      if (!known || !isSessionForecastFresh(known)) {
+        void selectLocation(sel);
+        return;
+      }
+      // The alerts page refreshes the persisted cache, so it can be newer.
+      const persisted = readForecastCache<WeatherApiResponse>();
+      const entry =
+        persisted && persisted.query === known.query && persisted.savedAt > known.savedAt
+          ? persisted
+          : known;
+      selection = sel;
+      showForecast(sel, entry, { notify: false });
+      if (sel.kind === "current") {
+        activeLoad = new AbortController();
+        void startGpsWatch(entry.response.location.lat, entry.response.location.lon, activeLoad);
       }
     }
 
     onDestroy(() => {
-      suggestAbort?.abort();
-      if (suggestTimer) clearTimeout(suggestTimer);
-      if (cityBlurRestoreTimer) clearTimeout(cityBlurRestoreTimer);
+      activeLoad?.abort();
       void stopGpsWatch();
       unregisterHomeRefresh(onAppResumed);
     });
 
     onMount(() => {
       registerHomeRefresh(onAppResumed);
-
-      if (isBootstrapped()) {
-        const cached = readForecastCache<WeatherApiResponse>();
-        if (cached) {
-          suppressSuggestOnce = true;
-          city = cached.response.location.name;
-          applyForecastResponse(cached.response, { notify: false });
-          void startGpsWatch(cached.response.location.lat, cached.response.location.lon);
-        }
-      } else {
-        void loadWeatherOnOpenOrResume();
-      }
+      if (isBootstrapped()) restoreOnRemount();
+      else loadOnLaunch();
     });
-
-    $effect(() => {
-      const q = city.trim();
-      suggestionsError = "";
-
-      if (suggestTimer) clearTimeout(suggestTimer);
-      suggestAbort?.abort();
-      suggestAbort = undefined;
-
-      if (suppressSuggestOnce) {
-        suppressSuggestOnce = false;
-        return;
-      }
-
-      if (q.length < 2) {
-        suggestions = [];
-        suggestionsOpen = false;
-        highlightedSuggestionIdx = -1;
-        return;
-      }
-
-      suggestAbort = new AbortController();
-      const signal = suggestAbort.signal;
-
-      suggestTimer = setTimeout(async () => {
-        suggestionsLoading = true;
-        highlightedSuggestionIdx = -1;
-        try {
-          const results = await fetchCitySearchSuggestions(q, { signal });
-          if (signal.aborted) return;
-          suggestions = results.slice(0, 150);
-          suggestionsOpen = suggestions.length > 0;
-        } catch (e: unknown) {
-          if (signal.aborted) return;
-          const msg = e instanceof Error ? e.message : "Failed to load suggestions";
-          suggestions = [];
-          suggestionsOpen = false;
-          suggestionsError = msg;
-        } finally {
-          suggestionsLoading = false;
-        }
-      }, 300);
-    });
-
-    function scheduleScrollRestoreAfterCityFocus() {
-      if (scrollLockBeforeCityInput === null) return;
-      const top = scrollLockBeforeCityInput;
-      const left = window.scrollX;
-      scrollLockBeforeCityInput = null;
-      const snap = () => window.scrollTo(left, top);
-      snap();
-      queueMicrotask(snap);
-      requestAnimationFrame(snap);
-      requestAnimationFrame(() => requestAnimationFrame(snap));
-      for (const ms of [0, 50, 120, 280, 450]) setTimeout(snap, ms);
-    }
-
-    function onCitySearchPointerDown(e: PointerEvent) {
-      const input = e.currentTarget as HTMLInputElement;
-      if (document.activeElement !== input) {
-        scrollLockBeforeCityInput = window.scrollY;
-        input.focus({ preventScroll: true });
-      }
-    }
 
     function refreshFavorites() {
       favorites = readFavoriteLocations();
     }
 
-    function toggleFavoriteForSuggestion(s: WeatherApiCitySearchResult, e: MouseEvent) {
-      e.preventDefault();
-      e.stopPropagation();
+    function toggleFavoriteForSuggestion(s: CitySearchSuggestion) {
       toggleFavoriteLocation(favoriteFromSuggestion(s));
       refreshFavorites();
     }
 
     function toggleFavoriteForCurrent() {
       if (!data) return;
-      const cached = readForecastCache<WeatherApiResponse>();
-      const query = cached?.query ?? `${data.location.lat},${data.location.lon}`;
+      const query = currentQuery ?? `${data.location.lat},${data.location.lon}`;
       toggleFavoriteLocation(favoriteFromWeatherLocation(data.location, query));
       refreshFavorites();
     }
 
-    function removeFavorite(id: string, e?: MouseEvent) {
-      e?.preventDefault();
-      e?.stopPropagation();
+    function removeFavorite(id: string) {
       removeFavoriteLocation(id);
       refreshFavorites();
     }
 
-    async function loadForecastForQuery(q: string) {
-      error = "";
-      cancelCityBlurRevertTimer();
-      loading = true;
-      data = null;
-      notificationPayload = null;
-      notificationSyncEnabled = false;
-      hourly = [];
-      daily = [];
-      currentPrecipChancePct = null;
-
-      try {
-        await stopGpsWatch();
-        const resp = await fetchWeatherForecast(q);
-        writeForecastCache(q, resp);
-        syncFavoriteWithWeatherLocation(q, resp.location);
-        refreshFavorites();
-        applyForecastResponse(resp);
-        suppressSuggestOnce = true;
-        suggestions = [];
-        suggestionsOpen = false;
-        suggestionsLoading = false;
-        suggestionsError = "";
-        highlightedSuggestionIdx = -1;
-        if (suggestTimer) clearTimeout(suggestTimer);
-        city = resp.location.name;
-        cityForecastCommittedThisFocus = true;
-      } catch (e: unknown) {
-        error = e instanceof Error ? e.message : "Request failed";
-        console.error(e);
-      } finally {
-        loading = false;
-      }
+    function selectPlace(query: string) {
+      searchOpen = false;
+      void selectLocation({ kind: "place", query });
     }
 
-    async function applyFavorite(f: FavoriteLocation) {
-      suppressSuggestOnce = true;
-      city = f.label;
-      highlightedSuggestionIdx = -1;
-      await loadForecastForQuery(f.query);
+    function selectCurrentLocation() {
+      searchOpen = false;
+      void selectLocation(CURRENT_LOCATION);
     }
 
-    function onCityInputFocus() {
-      cityInputFocused = true;
-      highlightedSuggestionIdx = -1;
-      if (cityBlurRestoreTimer !== undefined) {
-        clearTimeout(cityBlurRestoreTimer);
-        cityBlurRestoreTimer = undefined;
-      }
-      if (cityRestoreSnapshot !== null) {
-        scheduleScrollRestoreAfterCityFocus();
-        return;
-      }
-      cityForecastCommittedThisFocus = false;
-      cityRestoreSnapshot = city;
-      city = "";
-      scheduleScrollRestoreAfterCityFocus();
-    }
-
-    function cancelCityBlurRevertTimer() {
-      if (cityBlurRestoreTimer !== undefined) {
-        clearTimeout(cityBlurRestoreTimer);
-        cityBlurRestoreTimer = undefined;
-      }
-      cityRestoreSnapshot = null;
-    }
-
-    function onCityInputBlur() {
-      cityBlurRestoreTimer = setTimeout(() => {
-        cityBlurRestoreTimer = undefined;
-        suggestionsOpen = false;
-        const trimmed = city.trim();
-        const hadSnapshot = cityRestoreSnapshot !== null;
-
-        if (trimmed === "" && hadSnapshot) {
-          suppressSuggestOnce = true;
-          suggestions = [];
-          suggestionsLoading = false;
-          suggestionsError = "";
-          highlightedSuggestionIdx = -1;
-          city = cityRestoreSnapshot!;
-        } else if (trimmed !== "" && !cityForecastCommittedThisFocus) {
-          suppressSuggestOnce = true;
-          suggestions = [];
-          suggestionsLoading = false;
-          suggestionsError = "";
-          highlightedSuggestionIdx = -1;
-          if (data?.location?.name) {
-            city = data.location.name;
-          } else if (hadSnapshot) {
-            city = cityRestoreSnapshot!;
-          }
-        }
-
-        cityRestoreSnapshot = null;
-        cityForecastCommittedThisFocus = false;
-        cityInputFocused = false;
-      }, 120);
-    }
-
-    function applySuggestion(s: WeatherApiCitySearchResult) {
-      suppressSuggestOnce = true;
-      city = buildQueryFromSuggestion(s);
-      suggestions = [];
-      suggestionsOpen = false;
-      highlightedSuggestionIdx = -1;
-      void loadForecastForQuery(city);
-    }
-
-    function onCityKeyDown(e: KeyboardEvent) {
-      const listLength = favoritesOpen
-        ? favorites.length
-        : suggestionsOpen
-          ? suggestions.length
-          : 0;
-      if (!listLength) return;
-
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        highlightedSuggestionIdx = Math.min(listLength - 1, highlightedSuggestionIdx + 1);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        highlightedSuggestionIdx = Math.max(0, highlightedSuggestionIdx - 1);
-      } else if (e.key === "Enter") {
-        if (highlightedSuggestionIdx >= 0 && highlightedSuggestionIdx < listLength) {
-          e.preventDefault();
-          if (favoritesOpen) {
-            void applyFavorite(favorites[highlightedSuggestionIdx]);
-          } else {
-            applySuggestion(suggestions[highlightedSuggestionIdx]);
-          }
-        }
-      } else if (e.key === "Escape") {
-        suggestionsOpen = false;
-        highlightedSuggestionIdx = -1;
-      }
-    }
-
-    async function fetchWeather() {
-      const q = city.trim();
-      if (!q) {
-        error = "Enter a city or use current location.";
-        return;
-      }
-      await loadForecastForQuery(q);
+    function refreshShownLocation() {
+      void selectLocation(selection ?? CURRENT_LOCATION, { forceRefresh: true });
     }
 </script>
 
 <div class="page">
-  <h1>Weather App</h1>
+  <header class="page-header">
+    <h1>Weather App</h1>
+    <button
+      type="button"
+      class="icon-button search-toggle"
+      data-search-toggle
+      aria-label={searchOpen ? "Close search" : "Search locations"}
+      aria-expanded={searchOpen}
+      onclick={() => (searchOpen = !searchOpen)}
+    >
+      {#if searchOpen}
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      {:else}
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.6-3.6" /></svg>
+      {/if}
+    </button>
+  </header>
 
-  <div class="search">
-    <input
-      placeholder="Search location…"
-      bind:value={city}
-      onpointerdown={onCitySearchPointerDown}
-      onkeydown={onCityKeyDown}
-      onfocus={onCityInputFocus}
-      onblur={onCityInputBlur}
-      autocomplete="off"
-      aria-autocomplete="list"
-      aria-expanded={suggestionsOpen || favoritesOpen}
-      aria-controls="city-suggestions"
+  {#if searchOpen}
+    <LocationSearch
+      {favorites}
+      isFavorite={isLatLonFavorite}
+      onSelectCurrent={selectCurrentLocation}
+      onSelectPlace={selectPlace}
+      onToggleFavorite={toggleFavoriteForSuggestion}
+      onRemoveFavorite={removeFavorite}
+      onClose={() => (searchOpen = false)}
     />
-
-    {#if suggestionsLoading}
-      <div class="suggest-hint">Searching…</div>
-    {:else if suggestionsError}
-      <div class="suggest-hint error">{suggestionsError}</div>
-    {/if}
-
-    {#if favoritesOpen}
-      <div id="city-suggestions" class="suggestions" role="listbox" aria-label="Favorite locations">
-        <div class="suggestions-section-label">Favorites</div>
-        {#each favorites as f, idx (f.id)}
-          <div class="suggestion-row">
-            <button
-              type="button"
-              class="suggestion {idx === highlightedSuggestionIdx ? 'active' : ''}"
-              role="option"
-              aria-selected={idx === highlightedSuggestionIdx}
-              onclick={() => void applyFavorite(f)}
-            >
-              <div class="suggestion-name">{f.label.split(",")[0]}</div>
-              <div class="suggestion-meta">
-                {f.region ? `${f.region} • ` : ""}{f.country ?? ""}
-              </div>
-            </button>
-            <button
-              type="button"
-              class="favorite-toggle is-favorite"
-              aria-label="Remove {f.label} from favorites"
-              onclick={(e) => removeFavorite(f.id, e)}
-            >
-              ★
-            </button>
-          </div>
-        {/each}
-      </div>
-    {:else if suggestionsOpen}
-      <div id="city-suggestions" class="suggestions" role="listbox">
-        {#each suggestions as s, idx (s.url || `${idx}|${String(s.lat)}|${String(s.lon)}|${s.name}|${s.country}`)}
-          <div class="suggestion-row">
-            <button
-              type="button"
-              class="suggestion {idx === highlightedSuggestionIdx ? 'active' : ''}"
-              role="option"
-              aria-selected={idx === highlightedSuggestionIdx}
-              onclick={() => applySuggestion(s)}
-            >
-              <div class="suggestion-name">{s.name}</div>
-              <div class="suggestion-meta">{s.region ? `${s.region} • ` : ""}{s.country}</div>
-            </button>
-            <button
-              type="button"
-              class="favorite-toggle {isLatLonFavorite(s.lat, s.lon, s.name) ? 'is-favorite' : ''}"
-              aria-label="{isLatLonFavorite(s.lat, s.lon, s.name) ? 'Remove' : 'Add'} {s.name} {isLatLonFavorite(s.lat, s.lon, s.name) ? 'from' : 'to'} favorites"
-              onclick={(e) => toggleFavoriteForSuggestion(s, e)}
-            >
-              {isLatLonFavorite(s.lat, s.lon, s.name) ? "★" : "☆"}
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </div>
+  {/if}
 
   <div class="actions">
-    <button type="button" onclick={fetchWeather} disabled={loading}>Get Weather</button>
-    <button type="button" onclick={() => loadWeatherFromCurrentLocation()} disabled={loading}>Use Current Location</button>
     <label class="unit-select">
       <span class="unit-label">Units</span>
       <select bind:value={tempUnit} aria-label="Measurement units">
@@ -942,10 +745,12 @@
     <p style="color:red">{error}</p>
   {/if}
 
-  {#if locationPending}
+  {#if loadStatus !== "idle"}
     <div class="location-loading" role="status" aria-live="polite" aria-busy="true">
       <span class="location-loading-spinner" aria-hidden="true"></span>
-      <span class="location-loading-label">Loading…</span>
+      <span class="location-loading-label">
+        {loadStatus === "locating" ? "Finding your location…" : "Loading…"}
+      </span>
     </div>
   {/if}
 
@@ -987,6 +792,16 @@
 
   {#if data}
     <div class="card">
+      <button
+        type="button"
+        class="icon-button card-refresh"
+        class:spinning={loadStatus !== "idle"}
+        aria-label="Refresh {data.location.name} forecast"
+        disabled={loadStatus !== "idle"}
+        onclick={refreshShownLocation}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+      </button>
       <div class="card-header">
         <h2>{data.location.name}</h2>
         <button
@@ -1064,22 +879,63 @@
     margin: 0 0 0.5rem;
   }
 
-  .search {
-    width: 100%;
-    max-width: 520px;
-    margin: 0.5rem 0 0;
+  .page-header {
     position: relative;
-    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    /* Room for the search button so a long title never runs under it. */
+    padding-inline: 2.75rem;
   }
 
-  input {
-    padding: 0.5rem;
-    width: 100%;
-    box-sizing: border-box;
-    /* 16px+ avoids iOS Safari zoom-on-focus and stays readable on tiny screens. */
-    font-size: clamp(1rem, 0.92rem + 0.4vw, 1.05rem);
-    /* Reduce scroll-into-view padding when the UA still tries to center the focused field. */
-    scroll-margin-block: 0;
+  .icon-button {
+    display: inline-grid;
+    place-items: center;
+    width: 2.4rem;
+    height: 2.4rem;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #444;
+    cursor: pointer;
+  }
+
+  .icon-button:hover:not(:disabled) {
+    background: rgba(0, 0, 0, 0.06);
+  }
+
+  .icon-button svg {
+    width: 1.35rem;
+    height: 1.35rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .search-toggle {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .card-refresh {
+    position: absolute;
+    top: 0.4rem;
+    right: 0.4rem;
+    width: 2.1rem;
+    height: 2.1rem;
+  }
+
+  .card-refresh:disabled {
+    cursor: default;
+  }
+
+  .card-refresh.spinning svg {
+    animation: location-spin 0.8s linear infinite;
   }
 
   .actions {
@@ -1114,67 +970,6 @@
     font-size: inherit;
   }
 
-  .suggest-hint {
-    margin-top: 0.25rem;
-    font-size: clamp(0.78rem, 0.74rem + 0.2vw, 0.9rem);
-    opacity: 0.75;
-  }
-
-  .suggest-hint.error {
-    opacity: 1;
-    color: #b00020;
-  }
-
-  .suggestions {
-    position: absolute;
-    top: calc(100% + 6px);
-    left: 0;
-    right: 0;
-    background: white;
-    border: 1px solid #e6e6e6;
-    border-radius: 10px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
-    max-height: min(320px, 45vh);
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
-    z-index: 10;
-  }
-
-  .suggestion-row {
-    display: flex;
-    align-items: stretch;
-  }
-
-  .suggestion-row .suggestion {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .suggestion {
-    width: 100%;
-    text-align: left;
-    border: 0;
-    background: transparent;
-    padding: 0.6rem 0.75rem;
-    cursor: pointer;
-  }
-
-  .suggestion:hover,
-  .suggestion.active {
-    background: #f3f3f3;
-  }
-
-  .suggestions-section-label {
-    padding: 0.45rem 0.75rem 0.25rem;
-    font-size: clamp(0.72rem, 0.68rem + 0.15vw, 0.82rem);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    opacity: 0.55;
-  }
-
   .favorite-toggle {
     flex-shrink: 0;
     border: 0;
@@ -1195,6 +990,8 @@
   }
 
   .card-header {
+    /* Room for the refresh button in the card's corner. */
+    padding-inline: 2.25rem;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1210,18 +1007,8 @@
     padding: 0.15rem 0.35rem;
   }
 
-  .suggestion-name {
-    font-weight: 600;
-    font-size: clamp(0.9rem, 0.85rem + 0.3vw, 1rem);
-  }
-
-  .suggestion-meta {
-    font-size: clamp(0.78rem, 0.74rem + 0.2vw, 0.9rem);
-    opacity: 0.75;
-    margin-top: 0.05rem;
-  }
-
   .card {
+    position: relative;
     margin-top: 1rem;
     padding: 1rem;
     border-radius: 12px;
@@ -1257,6 +1044,10 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .card-refresh.spinning svg {
+      animation: none;
+    }
+
     .location-loading-spinner {
       animation: none;
       border-color: #888;

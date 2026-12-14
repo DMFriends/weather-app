@@ -28,11 +28,12 @@ export function readForecastCache<T>(): ForecastCacheRecord<T> | null {
   return safeParse(localStorage.getItem(STORAGE_KEY)) as ForecastCacheRecord<T> | null;
 }
 
-export function writeForecastCache<T>(query: string, response: T): void {
+/** `savedAt` defaults to now; pass the original time when re-saving an older forecast. */
+export function writeForecastCache<T>(query: string, response: T, savedAt: number = Date.now()): void {
   if (typeof localStorage === "undefined") return;
   const rec: ForecastCacheRecord<T> = {
     v: 1,
-    savedAt: Date.now(),
+    savedAt,
     query,
     response,
   };
