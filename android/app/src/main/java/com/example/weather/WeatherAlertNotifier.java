@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -25,7 +26,7 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * Schedules heads-up notifications for WeatherAPI alerts after native forecast refresh (e.g.
+ * Posts notifications for WeatherAPI alerts after native forecast refresh (e.g.
  * swipe-dismiss on the ongoing weather notification). Dedup strings match TS ({@link #dedupKey}). Each post
  * uses a sequential notification id in the reserved band so postings do not replace each other in-batch.
  */
@@ -33,11 +34,21 @@ public final class WeatherAlertNotifier {
 
     private static final String TAG = "WeatherAlertNotifier";
 
-    static final String CHANNEL_ID = "weather_alerts";
+    /**
+     * Neither channel is IMPORTANCE_HIGH, so alerts never pop up over the screen as heads-up
+     * notifications: they only appear in the status bar and notification shade. Android does not let
+     * an app change a channel's importance after creation, so each sound setting has its own channel.
+     */
+    static final String CHANNEL_ID_SILENT = "weather_alerts_silent";
+    static final String CHANNEL_ID_SOUND = "weather_alerts_sound";
+    /** IMPORTANCE_HIGH channel used by older builds. Deleted so its heads-up behaviour cannot return. */
+    private static final String LEGACY_CHANNEL_ID = "weather_alerts";
 
     private static final String PREFS = "weather_native_notification";
     private static final String KEY_PENDING_JSON = "pending_alerts_json";
     private static final String KEY_ALERTS_PAGE_OPENED = "alerts_page_opened";
+    private static final String KEY_ALERTS_ENABLED = "alert_notifications_enabled";
+    private static final String KEY_ALERTS_SOUND = "alert_notifications_sound";
 
     private static final int ALERT_NOTIFICATION_ID_BASE = 80_000;
     private static final int ALERT_NOTIFICATION_ID_RANGE = 9_000;
@@ -52,28 +63,83 @@ public final class WeatherAlertNotifier {
 
     /** Clears any OS alert notifications in the app's reserved id band (Capacitor + native). */
     public static void cancelAllScheduledAlertNotifications(Context context) {
+        cancelAlertNotificationsFrom(context, ALERT_NOTIFICATION_ID_BASE);
+    }
+
+    /**
+     * Cancels the posted alert notifications with an id from {@code firstStaleId} to the end of the
+     * band. It reads the app's active notifications instead of cancelling every id in the band,
+     * because one binder call per id blocks the calling thread for seconds.
+     */
+    private static void cancelAlertNotificationsFrom(Context context, int firstStaleId) {
         NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
-        for (int id = ALERT_NOTIFICATION_ID_BASE; id < ALERT_NOTIFICATION_ID_BASE + ALERT_NOTIFICATION_ID_RANGE; id++) {
-            try {
-                nm.cancel(alertNotificationTag(id), id);
-            } catch (Exception ignored) {
+        StatusBarNotification[] active;
+        try {
+            active = nm.getActiveNotifications();
+        } catch (Exception e) {
+            Log.w(TAG, "getActiveNotifications failed", e);
+            return;
+        }
+        for (StatusBarNotification sbn : active) {
+            int id = sbn.getId();
+            if (id >= firstStaleId && id < ALERT_NOTIFICATION_ID_BASE + ALERT_NOTIFICATION_ID_RANGE) {
+                nm.cancel(sbn.getTag(), id);
             }
         }
     }
 
-    public static void ensureChannel(Context context) {
+    public static void ensureChannels(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationChannel ch =
-            new NotificationChannel(
-                CHANNEL_ID,
-                "Weather alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            );
-        ch.setDescription("Severe weather alerts for your saved location.");
-        ch.enableVibration(true);
         NotificationManager nm = context.getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(ch);
+        if (nm == null) return;
+        nm.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+
+        NotificationChannel silent =
+            new NotificationChannel(
+                CHANNEL_ID_SILENT,
+                "Weather alerts (silent)",
+                NotificationManager.IMPORTANCE_LOW
+            );
+        silent.setDescription("Severe weather alerts, shown in the notification shade without sound.");
+        nm.createNotificationChannel(silent);
+
+        NotificationChannel sound =
+            new NotificationChannel(
+                CHANNEL_ID_SOUND,
+                "Weather alerts",
+                NotificationManager.IMPORTANCE_DEFAULT
+            );
+        sound.setDescription("Severe weather alerts, shown in the notification shade with sound.");
+        sound.enableVibration(true);
+        nm.createNotificationChannel(sound);
+    }
+
+    public static boolean areAlertsEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_ALERTS_ENABLED, true);
+    }
+
+    private static boolean isSoundEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_ALERTS_SOUND, true);
+    }
+
+    /**
+     * Saved from the alerts page. Stored here, not only in JS, because {@link WeatherSyncWorker}
+     * posts alerts while the WebView is not running. Turning alerts off also removes posted ones.
+     *
+     * <p>The settings live on the alerts page, so opening it to change them would otherwise always
+     * suppress the exit announcement ({@link #markAlertsPageOpened}). A settings change clears that
+     * flag, so leaving the app posts the current alerts with the new settings.
+     */
+    public static void setPreferences(Context context, boolean enabled, boolean sound) {
+        Context app = context.getApplicationContext();
+        prefs(app).edit().putBoolean(KEY_ALERTS_ENABLED, enabled).putBoolean(KEY_ALERTS_SOUND, sound).apply();
+        clearAlertsPageOpened(app);
+        if (!enabled) {
+            clearPending(app);
+            cancelAllScheduledAlertNotifications(app);
+            WeatherAlertDedupStorage.saveMapJson(app, "{}");
+        }
     }
 
     /**
@@ -89,6 +155,11 @@ public final class WeatherAlertNotifier {
      *     alone and retries later.
      */
     public static boolean scheduleFromForecastRoot(Context context, JSONObject root) {
+        if (!areAlertsEnabled(context)) {
+            // True so callers record the set as handled instead of retrying it.
+            return true;
+        }
+
         // Don't stack alert notifications on top of the "Updating…" spinner. Dedup state and the
         // currently posted alerts are deliberately left untouched so the next sync re-posts these.
         if (WeatherNotificationHelper.isUpdatingNotificationPosted(context)) {
@@ -153,6 +224,7 @@ public final class WeatherAlertNotifier {
         String json = prefs.getString(KEY_PENDING_JSON, null);
         if (json == null || json.isEmpty()) return;
         clearPending(app);
+        if (!areAlertsEnabled(app)) return;
 
         if (readInApp) {
             Log.i(TAG, "user opened /alerts this session; not notifying on exit");
@@ -182,11 +254,17 @@ public final class WeatherAlertNotifier {
             }
         }
 
-        cancelAllScheduledAlertNotifications(app);
+        // Every refresh reposts all active alerts. Alerts announced before are reposted without sound.
+        JSONObject previouslyNotified =
+            WeatherAlertDedupStorage.pruneExpiredNotifiedMap(
+                WeatherAlertDedupStorage.loadMapJson(app),
+                System.currentTimeMillis()
+            );
 
         JSONObject alertsWrap = root.optJSONObject("alerts");
         JSONArray alerts = coerceAlertsArray(alertsWrap);
         if (alerts == null || alerts.length() == 0) {
+            cancelAllScheduledAlertNotifications(app);
             WeatherAlertDedupStorage.saveMapJson(app, "{}");
             return;
         }
@@ -198,11 +276,13 @@ public final class WeatherAlertNotifier {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {
             Log.w(TAG, "Notifications disabled; skip alert scheduling");
+            cancelAllScheduledAlertNotifications(app);
             WeatherAlertDedupStorage.saveMapJson(app, "{}");
             return;
         }
 
-        ensureChannel(app);
+        ensureChannels(app);
+        boolean sound = isSoundEnabled(app);
 
         long now = System.currentTimeMillis();
         JSONObject notified = new JSONObject();
@@ -243,22 +323,28 @@ public final class WeatherAlertNotifier {
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
             PendingIntent tapPi = PendingIntent.getBroadcast(app, id, tap, piFlags);
 
+            // Priority only applies below Android 8, where there are no channels. PRIORITY_HIGH or
+            // CATEGORY_ALARM would make the alert pop up over the screen.
             NotificationCompat.Builder b =
-                new NotificationCompat.Builder(app, CHANNEL_ID)
+                new NotificationCompat.Builder(app, sound ? CHANNEL_ID_SOUND : CHANNEL_ID_SILENT)
                     .setSmallIcon(R.drawable.ic_stat_weather_rain)
                     .setContentTitle(title)
                     .setContentText(body)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                     .setContentIntent(tapPi)
                     .setAutoCancel(true)
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setPriority(sound ? NotificationCompat.PRIORITY_DEFAULT : NotificationCompat.PRIORITY_LOW)
+                    .setSilent(!sound || previouslyNotified.has(key))
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
 
+            // Same tag and id as the previous post, so this replaces it in place. Cancelling first would
+            // make the alerts disappear from the shade and then come back.
             nm.notify(alertNotificationTag(id), id, b.build());
             Log.i(TAG, "Scheduled alert notification id=" + id + " key.len=" + key.length());
         }
 
+        // Removes the alerts from the previous post that are not in this one.
+        cancelAlertNotificationsFrom(app, ALERT_NOTIFICATION_ID_BASE + notifySlot);
         WeatherAlertDedupStorage.saveMapJson(app, notified.toString());
     }
 

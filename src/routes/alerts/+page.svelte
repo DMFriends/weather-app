@@ -3,7 +3,13 @@
   import { page } from "$app/state";
   import { readForecastCache, writeForecastCache } from "$lib/weatherForecastCache";
   import { fetchWeatherForecast } from "$lib/weatherForecastApi";
-  import { setAlertsPageOpen, syncAlertNotifications } from "$lib/weatherAlertNotifications";
+  import {
+    readAlertNotificationPrefs,
+    setAlertNotificationPrefs,
+    setAlertsPageOpen,
+    syncAlertNotifications,
+    type AlertNotificationPrefs,
+  } from "$lib/weatherAlertNotifications";
   import {
     getRelevantAlerts,
     sortAlertsByEffectiveDesc,
@@ -16,6 +22,12 @@
   let locationName = $state("");
   let alerts: WeatherApiAlert[] = $state([]);
   let loaded = $state(false);
+  let notifyPrefs: AlertNotificationPrefs = $state(readAlertNotificationPrefs());
+
+  function updateNotifyPrefs(next: AlertNotificationPrefs) {
+    notifyPrefs = next;
+    void setAlertNotificationPrefs(next);
+  }
 
   let highlightedKey = $derived(page.url.searchParams.get("alert") ?? "");
 
@@ -107,7 +119,41 @@
 
 <div class="page">
   <header class="page-header">
-    <a class="back-link" href="/" aria-label="Back to home">← Back</a>
+    <div class="header-top">
+      <a class="back-link" href="/" aria-label="Back to home">← Back</a>
+      <div class="notify-toggles">
+        {#if notifyPrefs.enabled}
+          <button
+            type="button"
+            class="icon-toggle"
+            aria-pressed={notifyPrefs.sound}
+            aria-label="Alert notification sound"
+            title={notifyPrefs.sound ? "Alert notifications play a sound" : "Alert notifications are silent"}
+            onclick={() => updateNotifyPrefs({ ...notifyPrefs, sound: !notifyPrefs.sound })}
+          >
+            {#if notifyPrefs.sound}
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12,11.5ZM12,22q-0.82,0-1.41-0.59T10,20h4q0,0.82-0.59,1.41T12,22ZM4,19V17H6V10Q6,7.93 7.25,6.31T10.5,4.2V3.5q0-0.63 0.44-1.06T12,2t1.06,0.44T13.5,3.5V4.2q0.58,0.15 1.1,0.4t1,0.6q0,0-0.31,0.18T14.6,5.76T13.91,6.15T13.6,6.32q-0.38-0.18-0.78-0.25T12,6Q10.35,6 9.18,7.18T8,10v7h8V14.9q0,0 0.31,0t0.69,0t0.69,0t0.31,0V17h2v2H4Zm12.25-6V7h1.5v6h-1.5ZM13.5,11.5v-3H15v3H13.5Zm5.5,0v-3h1.5v3H19Z" /></svg>
+            {:else}
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.25,13V7h1.5v6h-1.5ZM13.5,11.5v-3H15v3H13.5Zm5.5,0v-3h1.5v3H19ZM4,19V17H6V10Q6,9.17 6.21,8.38q0.21-0.8 0.64-1.53l1.5,1.5Q8.18,8.75 8.09,9.16T8,10v7h6.2L1.4,4.2L2.8,2.8L21.2,21.2l-1.4,1.4L16.15,19H4ZM9.65,6.8L8.2,5.35q0.5-0.4 1.07-0.7T10.5,4.2V3.5q0-0.63 0.44-1.06T12,2t1.06,0.44T13.5,3.5V4.2q0.58,0.15 1.1,0.4t1,0.6q0,0-0.31,0.18T14.6,5.76T13.91,6.15T13.6,6.32q-0.38-0.18-0.78-0.25T12,6q-0.65,0-1.25,0.2T9.65,6.8Zm1.45,7.1ZM12,22q-0.82,0-1.41-0.59T10,20h4q0,0.82-0.59,1.41T12,22ZM12.05,9.2Z" /></svg>
+            {/if}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-toggle"
+          aria-pressed={notifyPrefs.enabled}
+          aria-label="Alert notifications"
+          title={notifyPrefs.enabled ? "Alert notifications are on" : "Alert notifications are off"}
+          onclick={() => updateNotifyPrefs({ ...notifyPrefs, enabled: !notifyPrefs.enabled })}
+        >
+          {#if notifyPrefs.enabled}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2,10Q2,7.5 3.11,5.41T6.1,1.95l1.17,1.6q-1.5,1.1-2.39,2.78T4,10H2Zm18,0q0-2-0.89-3.68T16.73,3.55l1.18-1.6q1.88,1.38 2.99,3.46T22,10H20ZM4,19V17H6V10Q6,7.93 7.25,6.31T10.5,4.2V3.5q0-0.63 0.44-1.06T12,2t1.06,0.44T13.5,3.5V4.2q2,0.5 3.25,2.11T18,10v7h2v2H4Zm8-7.5ZM12,22q-0.82,0-1.41-0.59T10,20h4q0,0.82-0.59,1.41T12,22ZM8,17h8V10q0-1.65-1.17-2.82T12,6T9.18,7.18T8,10v7Z" /></svg>
+          {:else}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4,19V17H6V10Q6,9.17 6.21,8.38q0.21-0.8 0.64-1.53l1.5,1.5Q8.18,8.75 8.09,9.16T8,10v7h6.2L1.4,4.2L2.8,2.8L21.2,21.2l-1.4,1.4L16.15,19H4Zm14-3.85l-2-2V10q0-1.65-1.17-2.82T12,6q-0.65,0-1.25,0.2T9.65,6.8L8.2,5.35q0.5-0.4 1.07-0.7T10.5,4.2V3.5q0-0.63 0.44-1.06T12,2t1.06,0.44T13.5,3.5V4.2q2,0.5 3.25,2.11T18,10v5.15ZM11.1,13.9ZM12,22q-0.82,0-1.41-0.59T10,20h4q0,0.82-0.59,1.41T12,22ZM12.83,9.98Z" /></svg>
+          {/if}
+        </button>
+      </div>
+    </div>
     <div class="page-header-intro">
       <h1>Weather alerts</h1>
       {#if locationName}
@@ -212,8 +258,43 @@
     font-size: clamp(1.2rem, 1rem + 1.2vw, 1.6rem);
   }
 
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .notify-toggles {
+    display: flex;
+    align-items: center;
+    gap: 0.15rem;
+  }
+
+  .icon-toggle {
+    display: inline-grid;
+    place-items: center;
+    width: 2.4rem;
+    height: 2.4rem;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #1f1f1f;
+    cursor: pointer;
+  }
+
+  .icon-toggle:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
+
+  .icon-toggle svg {
+    width: 24px;
+    height: 24px;
+    fill: currentColor;
+  }
+
   .back-link {
-    align-self: flex-start;
     text-decoration: none;
     color: inherit;
     padding: 0.35rem 0.6rem;

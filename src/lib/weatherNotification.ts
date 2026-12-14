@@ -67,6 +67,8 @@ export const WeatherNativeNotification = registerPlugin<{
 	scheduleWeatherAlertsFromForecastJson?: (opts: {
 		forecastJson: string;
 	}) => Promise<{ posted?: boolean }>;
+	/** Stored for {@link WeatherSyncWorker}; disabling also clears posted alert notifications. */
+	setAlertNotificationPrefs?: (opts: { enabled: boolean; sound: boolean }) => Promise<void>;
 	/** Records that /alerts was opened this session; suppresses alert notifications on app exit. */
 	markAlertsPageOpened?: () => Promise<void>;
 	consumePendingAlertKey?: () => Promise<{ key?: string }>;

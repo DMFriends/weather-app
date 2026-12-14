@@ -20,14 +20,73 @@ const WeatherAlertDedup = registerPlugin<{
 }>("WeatherAlertDedup");
 
 const STORAGE_KEY = "weather-app:notified-alerts:v1";
-const ALERT_CHANNEL_ID = "weather_alerts";
+const PREFS_STORAGE_KEY = "weather-app:alert-notification-prefs:v1";
 
 const ALERT_NOTIFICATION_ID_BASE = 80_000;
 const ALERT_NOTIFICATION_ID_RANGE = 9_000;
 
 type NotifiedMap = Record<string, number>;
 
-let alertChannelEnsured = false;
+export type AlertNotificationPrefs = {
+  enabled: boolean;
+  /** Android only: plays the default notification sound. Alerts never pop up over the screen either way. */
+  sound: boolean;
+};
+
+const DEFAULT_PREFS: AlertNotificationPrefs = { enabled: true, sound: true };
+
+export function readAlertNotificationPrefs(): AlertNotificationPrefs {
+  if (typeof localStorage === "undefined") return DEFAULT_PREFS;
+  try {
+    const o = JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY) ?? "null");
+    if (o && typeof o === "object") {
+      return {
+        enabled: typeof o.enabled === "boolean" ? o.enabled : DEFAULT_PREFS.enabled,
+        sound: typeof o.sound === "boolean" ? o.sound : DEFAULT_PREFS.sound,
+      };
+    }
+  } catch {
+    /* corrupt value: use defaults */
+  }
+  return DEFAULT_PREFS;
+}
+
+/** The background worker posts alerts while JS is not running, so it reads its own copy of the prefs. */
+async function pushPrefsToNative(prefs: AlertNotificationPrefs): Promise<void> {
+  if (Capacitor.getPlatform() !== "android") return;
+  try {
+    await WeatherNativeNotification.setAlertNotificationPrefs?.(prefs);
+  } catch {
+    /* older APK without the method */
+  }
+}
+
+let prefsPushedThisSession = false;
+
+export async function setAlertNotificationPrefs(prefs: AlertNotificationPrefs): Promise<void> {
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      /* quota / private mode */
+    }
+  }
+  await pushPrefsToNative(prefs);
+  prefsPushedThisSession = true;
+
+  if (!prefs.enabled) {
+    clearDeferredAlertPush();
+    await cancelAllWeatherAlertOsNotifications();
+    return;
+  }
+  // Changing a setting means the user wants the current alerts delivered with it, even though they
+  // are on /alerts and have read them. Forget the read and pushed state so leaving the app posts them.
+  lastPushedAlertsFingerprint = null;
+  lastPushedAlertsLocationKey = null;
+  if (Capacitor.isNativePlatform()) await pushAlertNotificationsIfNeeded(lastAlertsSnapshot);
+  // After the push, which marks the set as read again while /alerts is open.
+  viewedFingerprint = null;
+}
 
 /** Last forecast coordinates for web/iOS dedup clearing only */
 let lastAlertNotifyLocationKey: string | null = null;
@@ -140,6 +199,8 @@ function scheduleActiveAlertExpiryRecheck(alerts: WeatherApiAlert[]): void {
 }
 
 async function pushAlertNotificationsIfNeeded(alerts: WeatherApiAlert[]): Promise<void> {
+  if (!readAlertNotificationPrefs().enabled) return;
+
   const locKey = scheduleLocationKey(lastAlertLocation);
   const fp = activeAlertsFingerprint(alerts ?? []);
 
@@ -334,23 +395,6 @@ function hashForId(s: string): number {
   return Math.abs(h) % ALERT_NOTIFICATION_ID_RANGE;
 }
 
-async function ensureAlertChannel() {
-  if (Capacitor.getPlatform() !== "android") return;
-  if (alertChannelEnsured) return;
-  try {
-    await LocalNotifications.createChannel({
-      id: ALERT_CHANNEL_ID,
-      name: "Weather alerts",
-      description: "Severe weather alerts for your saved location.",
-      importance: 4,
-      vibration: true,
-    });
-    alertChannelEnsured = true;
-  } catch {
-    /* ignore */
-  }
-}
-
 /** Minimal forecast root for {@link WeatherAlertNotifier} / WeatherSyncWorker parity. */
 function buildForecastRootJsonForNative(
   alerts: WeatherApiAlert[],
@@ -426,6 +470,11 @@ export async function syncAlertNotifications(
   }
 
   if (!Capacitor.isNativePlatform()) return;
+  // Keeps native in step if it lost its copy (e.g. app data cleared on an update).
+  if (!prefsPushedThisSession) {
+    prefsPushedThisSession = true;
+    await pushPrefsToNative(readAlertNotificationPrefs());
+  }
   scheduleActiveAlertExpiryRecheck(lastAlertsSnapshot);
   await pushAlertNotificationsIfNeeded(lastAlertsSnapshot);
 }
@@ -447,15 +496,11 @@ async function ensureNotifyPermissions(): Promise<boolean> {
 async function schedulePendingAlertNotifications(alerts: WeatherApiAlert[]): Promise<boolean> {
   if (!Capacitor.isNativePlatform()) return false;
 
-  await cancelAllWeatherAlertOsNotifications();
-  await resetWeatherAlertDedupOnly();
-
-  if (!(await ensureNotifyPermissions())) {
-    await writeNotified({});
-    return false;
-  }
-
+  // Native replaces the posted alerts in place, removes the ones that ended and keeps its own record
+  // of announced alerts. Cancelling and clearing that record here first would empty the shade until
+  // the user leaves the app, and would make alerts that already sounded sound again.
   if (Capacitor.getPlatform() === "android") {
+    if (!(await ensureNotifyPermissions())) return false;
     try {
       const res = await WeatherNativeNotification.scheduleWeatherAlertsFromForecastJson?.({
         forecastJson: buildForecastRootJsonForNative(alerts ?? [], lastAlertLocation),
@@ -470,7 +515,13 @@ async function schedulePendingAlertNotifications(alerts: WeatherApiAlert[]): Pro
     }
   }
 
-  await ensureAlertChannel();
+  await cancelAllWeatherAlertOsNotifications();
+  await resetWeatherAlertDedupOnly();
+
+  if (!(await ensureNotifyPermissions())) {
+    await writeNotified({});
+    return false;
+  }
 
   if (!alerts?.length) {
     await writeNotified({});
@@ -519,7 +570,6 @@ async function schedulePendingAlertNotifications(alerts: WeatherApiAlert[]): Pro
         id: n.id,
         title: n.title,
         body: n.body,
-        channelId: ALERT_CHANNEL_ID,
         extra: n.extra,
       })),
     });

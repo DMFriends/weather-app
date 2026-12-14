@@ -126,6 +126,15 @@ public class WeatherNativeNotificationPlugin extends Plugin {
         }
     }
 
+    /** Alert notification settings from the alerts page; see {@link WeatherAlertNotifier#setPreferences}. */
+    @PluginMethod
+    public void setAlertNotificationPrefs(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        boolean sound = Boolean.TRUE.equals(call.getBoolean("sound", true));
+        WeatherAlertNotifier.setPreferences(getContext().getApplicationContext(), enabled, sound);
+        call.resolve();
+    }
+
     /** Records that /alerts was opened this session, suppressing alert notifications on app exit. */
     @PluginMethod
     public void markAlertsPageOpened(PluginCall call) {
