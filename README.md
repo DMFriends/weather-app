@@ -4,6 +4,8 @@ A simple, privacy-friendly weather mobile app powered by [WeatherAPI](https://ww
 
 Android builds are available on the [releases page](https://github.com/DMFriends/weather-app/releases/latest). See below for iOS build instructions.
 
+You can also take a look at some screenshots of the app [here](screenshots).
+
 ## Features
 
 - **Current conditions at a glance** — temperature, wind speed and direction, and chance of precipitation for right now.
