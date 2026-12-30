@@ -72,6 +72,7 @@ export type HourlyForecast = {
   dateLabel: string;
   tempF: number;
   precipChancePct: number;
+  precipEmoji: string;
   windMph: number;
   windDir: string;
 };
@@ -82,6 +83,7 @@ export type DailyForecast = {
   highF: number;
   lowF: number;
   precipChancePct: number;
+  precipEmoji: string;
   maxWindMph: number;
   maxWindDir: string;
 };
@@ -129,6 +131,11 @@ export function clampPct(n: unknown) {
 
 export function precipChanceFromRainSnow(rainPct: unknown, snowPct: unknown) {
   return Math.max(clampPct(rainPct), clampPct(snowPct));
+}
+
+/** Matches whichever chance {@link precipChanceFromRainSnow} reports; ties (including 0/0) read as rain. */
+export function precipEmojiFromRainSnow(rainPct: unknown, snowPct: unknown) {
+  return clampPct(snowPct) > clampPct(rainPct) ? "❄️" : "☔";
 }
 
 export function formatHourLabel(timeEpochSeconds: number) {
@@ -188,6 +195,7 @@ export function buildHourly(resp: WeatherApiResponse, limit = 72): HourlyForecas
     dateLabel: formatHourDateLabel(h.time_epoch),
     tempF: h.temp_f,
     precipChancePct: precipChanceFromRainSnow(h.chance_of_rain, h.chance_of_snow),
+    precipEmoji: precipEmojiFromRainSnow(h.chance_of_rain, h.chance_of_snow),
     windMph: typeof h.wind_mph === "number" ? h.wind_mph : 0,
     windDir: typeof h.wind_dir === "string" ? h.wind_dir : "",
   }));
@@ -215,16 +223,17 @@ export function buildDaily(resp: WeatherApiResponse, limit = 10): DailyForecast[
       highF: d.day.maxtemp_f,
       lowF: d.day.mintemp_f,
       precipChancePct: precipChanceFromRainSnow(d.day.daily_chance_of_rain, d.day.daily_chance_of_snow),
+      precipEmoji: precipEmojiFromRainSnow(d.day.daily_chance_of_rain, d.day.daily_chance_of_snow),
       maxWindMph: typeof d.day.maxwind_mph === "number" ? d.day.maxwind_mph : 0,
       maxWindDir,
     };
   });
 }
 
-export function currentPrecipChanceFromHourly(
+export function currentHourFromHourly(
   hourly: HourlyForecast[],
   currentEpochSec: number | undefined
-): number | null {
+): HourlyForecast | null {
   if (typeof currentEpochSec !== "number" || !hourly.length) return null;
   let best = hourly[0];
   let bestDist = Math.abs(best.timeEpoch - currentEpochSec);
@@ -235,7 +244,7 @@ export function currentPrecipChanceFromHourly(
       bestDist = dist;
     }
   }
-  return best.precipChancePct;
+  return best;
 }
 
 export function getAlerts(resp: WeatherApiResponse | null | undefined): WeatherApiAlert[] {

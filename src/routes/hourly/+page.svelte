@@ -84,7 +84,7 @@
               <span class="hour-temp">{formatTemp(h.tempF, tempUnit)}</span>
               <div class="hour-meta">
                 <span class="hour-pop" aria-label="Chance of precipitation">
-                  <span class="meta-icon" aria-hidden="true">☔</span>
+                  <span class="meta-icon" aria-hidden="true">{h.precipEmoji}</span>
                   <span class="meta-value">{h.precipChancePct}%</span>
                 </span>
                 <span class="hour-wind" aria-label="Wind">

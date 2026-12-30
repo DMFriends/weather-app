@@ -19,7 +19,7 @@
     import {
       buildDaily,
       buildHourly,
-      currentPrecipChanceFromHourly,
+      currentHourFromHourly,
       formatTempPrecise,
       formatWindSpeed,
       getRelevantAlerts,
@@ -70,7 +70,7 @@
     function buildHourlyAndDaily(resp: WeatherApiResponse) {
       hourly = buildHourly(resp);
       daily = buildDaily(resp);
-      currentPrecipChancePct = currentPrecipChanceFromHourly(
+      currentHour = currentHourFromHourly(
         hourly,
         resp.current?.last_updated_epoch
       );
@@ -81,7 +81,7 @@
     let currentQuery: string | null = $state(null);
     let hourly: HourlyForecast[] = $state([]);
     let daily: DailyForecast[] = $state([]);
-    let currentPrecipChancePct: number | null = $state(null);
+    let currentHour: HourlyForecast | null = $state(null);
     /** The location the user asked for. While it loads, the page can still show another one. */
     let selection: LocationSelection | null = $state(null);
     /** The location that `data` is for. */
@@ -489,7 +489,7 @@
       data = resp;
       currentQuery = query;
       buildHourlyAndDaily(resp);
-      notificationPayload = { weather: resp, precipPct: currentPrecipChancePct };
+      notificationPayload = { weather: resp, precipPct: currentHour?.precipChancePct ?? null };
       const notify = opts?.notify ?? true;
       if (notify) {
         notificationSyncEnabled = true;
@@ -505,7 +505,7 @@
       notificationSyncEnabled = false;
       hourly = [];
       daily = [];
-      currentPrecipChancePct = null;
+      currentHour = null;
     }
 
     /**
@@ -839,7 +839,7 @@
           data.current.wind_degree
         )}°)
       </p>
-      <p>☔ {currentPrecipChancePct ?? 0}% precip</p>
+      <p>{currentHour?.precipEmoji ?? "☔"} {currentHour?.precipChancePct ?? 0}% precip</p>
     </div>
   {/if}
 

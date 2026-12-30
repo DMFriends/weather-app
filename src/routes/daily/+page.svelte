@@ -69,7 +69,7 @@
             <span class="lo">Low {formatTemp(d.lowF, tempUnit)}</span>
           </div>
           <div class="daily-meta">
-            <span>☔ {d.precipChancePct}% precip</span>
+            <span>{d.precipEmoji} {d.precipChancePct}% precip</span>
             <span
               >💨 {formatWindSpeed(d.maxWindMph, tempUnit)}{d.maxWindDir
                 ? ` ${d.maxWindDir}`
